@@ -47,8 +47,10 @@ global InsertCopyPasteTerminals := Map(
 global CtrlShiftTabTerminals := Map(
     "windowsterminal.exe", true,
     "wezterm-gui.exe", true,
+    "kitty.exe", true,
     "hyper.exe", true,
     "tabby.exe", true,
+    "rio.exe", true,
 )
 
 GetActiveProcessName() {
@@ -56,14 +58,39 @@ GetActiveProcessName() {
     return ""
 }
 
-SendMapped(keys) {
-    Send keys
-    ; If Alt is still physically held after Send restores modifiers, emit the
-    ; mask key so releasing Shift before Alt cannot trigger Alt + Shift layout
-    ; switching or focus app menu bars.
+GetCopyPasteStyleForWindow(proc, winClass) {
+    if (CtrlShiftTerminals.Has(proc)) {
+        return "ctrl_shift"
+    }
+    if (InsertCopyPasteTerminals.Has(proc) || winClass == "ConsoleWindowClass") {
+        return "insert"
+    }
+    return "standard"
+}
+
+GetActiveCopyPasteStyle() {
+    hwnd := WinExist("A")
+    if (!hwnd) {
+        return "standard"
+    }
+    proc := ""
+    winClass := ""
+    try proc := StrLower(WinGetProcessName("ahk_id " hwnd))
+    try winClass := WinGetClass("ahk_id " hwnd)
+    return GetCopyPasteStyleForWindow(proc, winClass)
+}
+
+MaskAltIfHeld() {
+    ; If Alt is still physically held, emit the mask key so releasing Shift
+    ; before Alt cannot trigger Alt + Shift layout switching or focus app menu bars.
     if (GetKeyState("Alt", "P")) {
         Send "{Blind}{vkE8}"
     }
+}
+
+SendMapped(keys) {
+    Send keys
+    MaskAltIfHeld()
 }
 
 ; =========================================================
@@ -71,7 +98,8 @@ SendMapped(keys) {
 ; Works across apps (including Office, WordPad, Outlook, etc.)
 ; by temporarily placing only CF_UNICODETEXT on the clipboard,
 ; sending standard Paste, and restoring the original clipboard
-; asynchronously without polluting Windows Clipboard History.
+; asynchronously — marking both the temporary write and the
+; restoration excluded from Windows Clipboard History & monitors.
 ; =========================================================
 global CF_TEXT := 1
 global CF_OEMTEXT := 7
@@ -82,11 +110,17 @@ global CF_EXCLUDE_MONITOR := DllCall("RegisterClipboardFormatW", "Str", "Exclude
 global CF_CAN_INCLUDE_HISTORY := DllCall("RegisterClipboardFormatW", "Str", "CanIncludeInClipboardHistory", "UInt")
 global CF_CAN_UPLOAD_CLOUD := DllCall("RegisterClipboardFormatW", "Str", "CanUploadToCloudClipboard", "UInt")
 
+global CLIPBOARD_RESTORE_DELAY_MS := 500
+global CLIPBOARD_RESTORE_RETRY_MS := 200
+global CLIPBOARD_RESTORE_MAX_RETRIES := 3
+
 global PendingRestoreSaved := ""
 global PendingRestoreSeq := 0
-global RestoreClipTimerFn := RestorePendingClipboard
+global PendingRestoreRetries := 0
+global RestoreClipTimerFn := RestorePendingClipboard.Bind(false)
 
-OnExit((*) => RestorePendingClipboard())
+; Always return 0 so OnExit never blocks script exit or reload
+OnExit((*) => (RestorePendingClipboard(true), 0))
 
 GetClipboardSeq() {
     return DllCall("GetClipboardSequenceNumber", "UInt")
@@ -97,9 +131,17 @@ OpenClipboardWithRetry(retries := 20, delayMs := 10) {
         if (DllCall("OpenClipboard", "Ptr", A_ScriptHwnd, "Int")) {
             return true
         }
-        Sleep delayMs
+        if (A_Index < retries) {
+            Sleep delayMs
+        }
     }
     return false
+}
+
+IsQuietFlagFormat(fmt) {
+    return ((CF_EXCLUDE_MONITOR && fmt == CF_EXCLUDE_MONITOR)
+        || (CF_CAN_INCLUDE_HISTORY && fmt == CF_CAN_INCLUDE_HISTORY)
+        || (CF_CAN_UPLOAD_CLOUD && fmt == CF_CAN_UPLOAD_CLOUD))
 }
 
 IsPlainTextOnlyFormat(fmt) {
@@ -107,9 +149,7 @@ IsPlainTextOnlyFormat(fmt) {
         || fmt == CF_OEMTEXT
         || fmt == CF_UNICODETEXT
         || fmt == CF_LOCALE
-        || (CF_EXCLUDE_MONITOR && fmt == CF_EXCLUDE_MONITOR)
-        || (CF_CAN_INCLUDE_HISTORY && fmt == CF_CAN_INCLUDE_HISTORY)
-        || (CF_CAN_UPLOAD_CLOUD && fmt == CF_CAN_UPLOAD_CLOUD))
+        || IsQuietFlagFormat(fmt))
 }
 
 ClipboardHasRichFormats() {
@@ -135,113 +175,196 @@ ClipboardHasRichFormats() {
     return hasRich
 }
 
-SetClipboardDwordFlag(fmt, value) {
-    if (!fmt) {
-        return false
+QuietFlagsByteSize() {
+    total := 0
+    if (CF_EXCLUDE_MONITOR) {
+        total += 12
     }
-    GMEM_MOVEABLE := 0x0002
-    hMem := DllCall("GlobalAlloc", "UInt", GMEM_MOVEABLE, "UPtr", 4, "Ptr")
-    if (!hMem) {
-        return false
+    if (CF_CAN_INCLUDE_HISTORY) {
+        total += 12
     }
-    pMem := DllCall("GlobalLock", "Ptr", hMem, "Ptr")
-    if (!pMem) {
-        DllCall("GlobalFree", "Ptr", hMem)
-        return false
+    if (CF_CAN_UPLOAD_CLOUD) {
+        total += 12
     }
-    NumPut("UInt", value, pMem)
-    DllCall("GlobalUnlock", "Ptr", hMem)
-    if (!DllCall("SetClipboardData", "UInt", fmt, "Ptr", hMem, "Ptr")) {
-        DllCall("GlobalFree", "Ptr", hMem)
-        return false
-    }
-    return true
+    return total
 }
 
-SetPlainTextClipboardQuiet(text) {
-    GMEM_MOVEABLE := 0x0002
-    byteSize := StrPut(text, "UTF-16")
-    hMem := DllCall("GlobalAlloc", "UInt", GMEM_MOVEABLE, "UPtr", byteSize, "Ptr")
-    if (!hMem) {
-        return false
+AppendQuietFlags(buf, offset) {
+    if (CF_EXCLUDE_MONITOR) {
+        NumPut("UInt", CF_EXCLUDE_MONITOR, "UInt", 4, "UInt", 1, buf, offset)
+        offset += 12
     }
-    pMem := DllCall("GlobalLock", "Ptr", hMem, "Ptr")
-    if (!pMem) {
-        DllCall("GlobalFree", "Ptr", hMem)
-        return false
+    if (CF_CAN_INCLUDE_HISTORY) {
+        NumPut("UInt", CF_CAN_INCLUDE_HISTORY, "UInt", 4, "UInt", 0, buf, offset)
+        offset += 12
     }
-    StrPut(text, pMem, "UTF-16")
-    DllCall("GlobalUnlock", "Ptr", hMem)
+    if (CF_CAN_UPLOAD_CLOUD) {
+        NumPut("UInt", CF_CAN_UPLOAD_CLOUD, "UInt", 4, "UInt", 0, buf, offset)
+        offset += 12
+    }
+    return offset
+}
 
-    if (!OpenClipboardWithRetry()) {
-        DllCall("GlobalFree", "Ptr", hMem)
-        return false
+BuildQuietPlainTextClip(text) {
+    textBytes := StrPut(text, "UTF-16")
+    buf := Buffer(8 + textBytes + QuietFlagsByteSize() + 4, 0)
+    offset := 0
+    NumPut("UInt", CF_UNICODETEXT, "UInt", textBytes, buf, offset)
+    offset += 8
+    StrPut(text, buf.Ptr + offset, "UTF-16")
+    offset += textBytes
+    offset := AppendQuietFlags(buf, offset)
+    NumPut("UInt", 0, buf, offset)
+    return ClipboardAll(buf)
+}
+
+; Wraps a ClipboardAll snapshot with monitor/history/cloud exclusion flags so
+; restoring the original clipboard never pollutes Windows Clipboard History.
+; Reuses the original object with zero copy when all quiet flags are already set.
+MakeQuietClipboardAll(saved) {
+    if (!(saved is ClipboardAll) || saved.Size < 4) {
+        return saved
     }
 
-    ok := false
-    try {
-        if (!DllCall("EmptyClipboard", "Int")) {
-            DllCall("GlobalFree", "Ptr", hMem)
-            return false
+    hasExcl := !CF_EXCLUDE_MONITOR
+    hasHist := !CF_CAN_INCLUDE_HISTORY
+    hasCloud := !CF_CAN_UPLOAD_CLOUD
+    contentBytes := 0
+    offset := 0
+
+    while (offset + 4 <= saved.Size) {
+        fmt := NumGet(saved, offset, "UInt")
+        offset += 4
+        if (fmt == 0) {
+            break
         }
-        if (!DllCall("SetClipboardData", "UInt", CF_UNICODETEXT, "Ptr", hMem, "Ptr")) {
-            DllCall("GlobalFree", "Ptr", hMem)
-            return false
+        if (offset + 4 > saved.Size) {
+            return saved
         }
-        ; Ownership of hMem transferred to Windows; do not free it after this point.
-        SetClipboardDwordFlag(CF_EXCLUDE_MONITOR, 1)
-        SetClipboardDwordFlag(CF_CAN_INCLUDE_HISTORY, 0)
-        SetClipboardDwordFlag(CF_CAN_UPLOAD_CLOUD, 0)
-        ok := true
-    } finally {
-        DllCall("CloseClipboard")
+        sz := NumGet(saved, offset, "UInt")
+        offset += 4
+        if (offset + sz > saved.Size) {
+            return saved
+        }
+
+        if (CF_EXCLUDE_MONITOR && fmt == CF_EXCLUDE_MONITOR) {
+            if (sz == 4 && NumGet(saved, offset, "UInt") == 1) {
+                hasExcl := true
+            }
+        } else if (CF_CAN_INCLUDE_HISTORY && fmt == CF_CAN_INCLUDE_HISTORY) {
+            if (sz == 4 && NumGet(saved, offset, "UInt") == 0) {
+                hasHist := true
+            }
+        } else if (CF_CAN_UPLOAD_CLOUD && fmt == CF_CAN_UPLOAD_CLOUD) {
+            if (sz == 4 && NumGet(saved, offset, "UInt") == 0) {
+                hasCloud := true
+            }
+        } else {
+            contentBytes += 8 + sz
+        }
+        offset += sz
     }
-    return ok
+
+    if (contentBytes == 0 || (hasExcl && hasHist && hasCloud)) {
+        return saved
+    }
+
+    buf := Buffer(contentBytes + QuietFlagsByteSize() + 4, 0)
+    writeOff := 0
+    offset := 0
+
+    while (offset + 4 <= saved.Size) {
+        fmt := NumGet(saved, offset, "UInt")
+        offset += 4
+        if (fmt == 0) {
+            break
+        }
+        sz := NumGet(saved, offset, "UInt")
+        offset += 4
+        if (!IsQuietFlagFormat(fmt)) {
+            NumPut("UInt", fmt, "UInt", sz, buf, writeOff)
+            writeOff += 8
+            if (sz > 0) {
+                DllCall("RtlMoveMemory", "Ptr", buf.Ptr + writeOff, "Ptr", saved.Ptr + offset, "UPtr", sz)
+                writeOff += sz
+            }
+        }
+        offset += sz
+    }
+
+    writeOff := AppendQuietFlags(buf, writeOff)
+    NumPut("UInt", 0, buf, writeOff)
+    return ClipboardAll(buf)
+}
+
+ClearPendingRestoreState() {
+    global PendingRestoreSaved, PendingRestoreSeq, PendingRestoreRetries
+    PendingRestoreSaved := ""
+    PendingRestoreSeq := 0
+    PendingRestoreRetries := 0
 }
 
 CancelPendingClipboardRestore() {
-    global PendingRestoreSaved, PendingRestoreSeq, RestoreClipTimerFn
-    SetTimer RestoreClipTimerFn, 0
-    PendingRestoreSaved := ""
-    PendingRestoreSeq := 0
+    prevCritical := Critical("On")
+    try {
+        global RestoreClipTimerFn
+        SetTimer RestoreClipTimerFn, 0
+        ClearPendingRestoreState()
+    } finally {
+        Critical(prevCritical)
+    }
 }
 
-RestorePendingClipboard() {
-    global PendingRestoreSaved, PendingRestoreSeq, RestoreClipTimerFn
-    SetTimer RestoreClipTimerFn, 0
-    if (!(PendingRestoreSaved is ClipboardAll)) {
-        PendingRestoreSaved := ""
-        PendingRestoreSeq := 0
-        return
-    }
-    saved := PendingRestoreSaved
-    expectedSeq := PendingRestoreSeq
-    PendingRestoreSaved := ""
-    PendingRestoreSeq := 0
+RestorePendingClipboard(isFinal := false) {
+    prevCritical := Critical("On")
+    try {
+        global PendingRestoreSaved, PendingRestoreSeq, PendingRestoreRetries, RestoreClipTimerFn
+        SetTimer RestoreClipTimerFn, 0
+        if (!(PendingRestoreSaved is ClipboardAll) || GetClipboardSeq() != PendingRestoreSeq) {
+            ClearPendingRestoreState()
+            return
+        }
 
-    ; Only restore if nothing else modified the clipboard in the meantime
-    if (GetClipboardSeq() == expectedSeq) {
-        try A_Clipboard := saved
+        try {
+            A_Clipboard := PendingRestoreSaved
+            ClearPendingRestoreState()
+        } catch {
+            if (!isFinal && PendingRestoreRetries < CLIPBOARD_RESTORE_MAX_RETRIES) {
+                PendingRestoreRetries += 1
+                SetTimer RestoreClipTimerFn, -CLIPBOARD_RESTORE_RETRY_MS
+            } else {
+                ClearPendingRestoreState()
+            }
+        }
+    } finally {
+        Critical(prevCritical)
     }
 }
 
 SendCopy() {
-    CancelPendingClipboardRestore()
-    proc := GetActiveProcessName()
-    if (CtrlShiftTerminals.Has(proc)) {
-        SendMapped("^+{vk43}")
-    } else if (InsertCopyPasteTerminals.Has(proc)) {
-        SendMapped("^{Insert}")
-    } else {
-        SendMapped("^{vk43}")
+    prevCritical := Critical("On")
+    try {
+        CancelPendingClipboardRestore()
+        style := GetActiveCopyPasteStyle()
+        if (style == "ctrl_shift") {
+            SendMapped("^+{vk43}")
+        } else if (style == "insert") {
+            SendMapped("^{Insert}")
+        } else {
+            SendMapped("^{vk43}")
+        }
+    } finally {
+        Critical(prevCritical)
     }
 }
 
-SendPasteKeys() {
-    proc := GetActiveProcessName()
-    if (CtrlShiftTerminals.Has(proc)) {
+SendPasteKeys(style := "") {
+    if (style == "") {
+        style := GetActiveCopyPasteStyle()
+    }
+    if (style == "ctrl_shift") {
         SendMapped("^+{vk56}")
-    } else if (InsertCopyPasteTerminals.Has(proc)) {
+    } else if (style == "insert") {
         SendMapped("+{Insert}")
     } else {
         SendMapped("^{vk56}")
@@ -249,60 +372,83 @@ SendPasteKeys() {
 }
 
 SendPaste() {
-    ; If a plain-text paste temporarily stripped the clipboard, restore
-    ; the original rich clipboard immediately before a normal paste.
-    RestorePendingClipboard()
-    SendPasteKeys()
+    prevCritical := Critical("On")
+    try {
+        ; If a plain-text paste temporarily stripped the clipboard, restore
+        ; the original rich clipboard immediately before a normal paste.
+        RestorePendingClipboard(false)
+        SendPasteKeys()
+    } finally {
+        Critical(prevCritical)
+    }
 }
 
 PasteWithoutFormatting() {
-    global PendingRestoreSaved, PendingRestoreSeq, RestoreClipTimerFn
+    prevCritical := Critical("On")
+    try {
+        global PendingRestoreSaved, PendingRestoreSeq, PendingRestoreRetries, RestoreClipTimerFn
 
-    ; If the clipboard is currently in our temporary stripped plain-text state
-    ; (rapid repeated Alt + Shift + V), keep the original saved snapshot and
-    ; extend the restore window.
-    if ((PendingRestoreSaved is ClipboardAll) && GetClipboardSeq() == PendingRestoreSeq) {
-        SetTimer RestoreClipTimerFn, -350
-        SendPasteKeys()
-        return
+        ; Mask Alt + Shift immediately before any slow clipboard reads or early
+        ; returns so releasing Shift/Alt never switches keyboard layout or focuses menus.
+        MaskAltIfHeld()
+
+        style := GetActiveCopyPasteStyle()
+
+        ; If the clipboard is currently in our temporary stripped plain-text state
+        ; (rapid repeated Alt + Shift + V), keep the original saved snapshot and
+        ; extend the restore window.
+        if ((PendingRestoreSaved is ClipboardAll) && GetClipboardSeq() == PendingRestoreSeq) {
+            PendingRestoreRetries := 0
+            SetTimer RestoreClipTimerFn, -CLIPBOARD_RESTORE_DELAY_MS
+            SendPasteKeys(style)
+            return
+        }
+
+        CancelPendingClipboardRestore()
+
+        ; Only operate on text clipboards; leave images and copied files untouched.
+        hasUnicode := DllCall("IsClipboardFormatAvailable", "UInt", CF_UNICODETEXT, "Int")
+        hasAnsi := DllCall("IsClipboardFormatAvailable", "UInt", CF_TEXT, "Int")
+        if (!hasUnicode && !hasAnsi) {
+            return
+        }
+
+        ; Fast path: terminals only paste plain text, or clipboard already has no rich formats.
+        if (style != "standard" || !ClipboardHasRichFormats()) {
+            SendPasteKeys(style)
+            return
+        }
+
+        plainText := ""
+        try plainText := A_Clipboard
+        if (plainText == "") {
+            return
+        }
+
+        saved := ""
+        try saved := ClipboardAll()
+        if (!(saved is ClipboardAll) || saved.Size == 0) {
+            return
+        }
+
+        quietSaved := MakeQuietClipboardAll(saved)
+        saved := ""
+
+        try {
+            A_Clipboard := BuildQuietPlainTextClip(plainText)
+        } catch {
+            return
+        }
+
+        PendingRestoreSaved := quietSaved
+        PendingRestoreSeq := GetClipboardSeq()
+        PendingRestoreRetries := 0
+        SetTimer RestoreClipTimerFn, -CLIPBOARD_RESTORE_DELAY_MS
+
+        SendPasteKeys(style)
+    } finally {
+        Critical(prevCritical)
     }
-
-    CancelPendingClipboardRestore()
-
-    ; Only operate on text clipboards; leave images and copied files untouched.
-    hasUnicode := DllCall("IsClipboardFormatAvailable", "UInt", CF_UNICODETEXT, "Int")
-    hasAnsi := DllCall("IsClipboardFormatAvailable", "UInt", CF_TEXT, "Int")
-    if (!hasUnicode && !hasAnsi) {
-        return
-    }
-
-    ; Fast path: clipboard already contains only plain text.
-    if (!ClipboardHasRichFormats()) {
-        SendPasteKeys()
-        return
-    }
-
-    plainText := ""
-    try plainText := A_Clipboard
-    if (plainText == "") {
-        return
-    }
-
-    saved := ""
-    try saved := ClipboardAll()
-    if (!(saved is ClipboardAll)) {
-        return
-    }
-
-    if (!SetPlainTextClipboardQuiet(plainText)) {
-        return
-    }
-
-    PendingRestoreSaved := saved
-    PendingRestoreSeq := GetClipboardSeq()
-    SetTimer RestoreClipTimerFn, -350
-
-    SendPasteKeys()
 }
 
 ; Shell windows and system hosts that should never be closed with Alt + Q
@@ -349,7 +495,8 @@ CloseWindow(hwnd) {
     }
 
     ; Normalize to top-level window (GA_ROOT = 2) so dialogs/popups still close themselves
-    rootHwnd := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr")
+    GA_ROOT := 2
+    rootHwnd := DllCall("GetAncestor", "Ptr", hwnd, "UInt", GA_ROOT, "Ptr")
     if (rootHwnd) {
         hwnd := rootHwnd
     }
@@ -367,7 +514,7 @@ CloseWindow(hwnd) {
 
     ; Fallback if PostMessageW is rejected (e.g., UIAccess targeting an elevated window)
     try {
-        Send "!{F4}"
+        SendMapped("!{F4}")
         return true
     }
     return false

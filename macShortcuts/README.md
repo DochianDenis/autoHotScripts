@@ -12,13 +12,13 @@ An [AutoHotkey v2](https://www.autohotkey.com/) script that brings macOS-style `
 | Shortcut | Action | Notes |
 | --- | --- | --- |
 | `Alt + Q` | Close the currently active window | Works in desktop apps, browsers, and fullscreen games |
-| `Alt + W` | Close active tab / document (`Ctrl + W`) | Uses `Ctrl + Shift + W` in modern terminals (Windows Terminal, WezTerm, Tabby, Hyper) |
+| `Alt + W` | Close active tab / document (`Ctrl + W`) | Uses `Ctrl + Shift + W` in modern terminals (Windows Terminal, WezTerm, Kitty, Hyper, Tabby, Rio) |
 | `Alt + T` | Open a new tab (`Ctrl + T`) | Uses `Ctrl + Shift + T` in modern terminals |
 | `Alt + Shift + T` | Reopen last closed tab (`Ctrl + Shift + T`) | Works across browsers, File Explorer, and tabbed editors |
 | `Alt + A` | Select all (`Ctrl + A`) | Uses `Ctrl + Shift + A` in Windows Terminal |
-| `Alt + C` | Copy to clipboard (`Ctrl + C`) | Uses `Ctrl + Shift + C` (Windows Terminal / WezTerm / Alacritty / Kitty / Hyper / Tabby / Rio) or `Ctrl + Insert` (mintty / PuTTY) so `Ctrl + C` still sends `SIGINT` |
+| `Alt + C` | Copy to clipboard (`Ctrl + C`) | Uses `Ctrl + Shift + C` (Windows Terminal / WezTerm / Alacritty / Kitty / Hyper / Tabby / Rio) or `Ctrl + Insert` (mintty / PuTTY / classic Windows Console `cmd.exe` & `powershell.exe`) so `Ctrl + C` still sends `SIGINT` |
 | `Alt + V` | Paste (`Ctrl + V`) | Uses `Ctrl + Shift + V` or `Shift + Insert` in terminals |
-| `Alt + Shift + V` | Paste without formatting | Temporarily strips rich clipboard formats, pastes plain text via standard Paste, and restores the original clipboard without polluting Windows Clipboard History |
+| `Alt + Shift + V` | Paste without formatting | Temporarily strips rich clipboard formats, pastes plain text via standard Paste, and quietly restores the original clipboard without polluting Windows Clipboard History |
 | `Alt + S` | Save (`Ctrl + S`) | Works across standard Windows apps and editors |
 
 All original Windows shortcuts (`Ctrl + C`, `Ctrl + V`, `Ctrl + Shift + V`, `Ctrl + A`, `Ctrl + S`, `Ctrl + W`, `Ctrl + T`, `Ctrl + Shift + T`, etc.) remain completely untouched and continue to work normally.
@@ -27,8 +27,8 @@ All original Windows shortcuts (`Ctrl + C`, `Ctrl + V`, `Ctrl + Shift + V`, `Ctr
 
 - **Fullscreen & game friendly**: Forces the low-level keyboard hook (`#UseHook true`, `InstallKeybdHook true`) and sets the script process priority to `High` so hotkeys stay responsive under load.
 - **Asynchronous close with fallback (`Alt + Q`)**: Normalizes the active window to its top-level owner (`GA_ROOT`) and sends `WM_CLOSE` via `PostMessageW`, falling back to `Alt + F4` if rejected.
-- **Universal plain-text paste (`Alt + Shift + V`)**: Works even in apps that do not support `Ctrl + Shift + V` (such as classic Microsoft Office, Outlook, WordPad, or RichEdit controls) by stripping HTML/RTF formatting on the clipboard, pasting plain text, and restoring the original clipboard asynchronously while marking the temporary write excluded from Windows Clipboard History and Cloud Clipboard.
-- **Terminal-aware mappings**: Automatically uses terminal-native copy/paste/tab shortcuts in Windows Terminal, WezTerm, Alacritty, Kitty, Hyper, Tabby, Rio, mintty (Git Bash), and PuTTY while keeping `Ctrl + C` untouched for `SIGINT`.
+- **Universal plain-text paste (`Alt + Shift + V`)**: Works even in apps that do not support `Ctrl + Shift + V` (such as classic Microsoft Office, Outlook, WordPad, or RichEdit controls) by stripping HTML/RTF formatting on the clipboard, pasting plain text, and restoring the original clipboard asynchronously (with lock-contention retries) while marking both the temporary write and the restoration excluded from Windows Clipboard History and Cloud Clipboard. Takes a fast path in terminals without touching the clipboard.
+- **Terminal-aware mappings**: Automatically uses terminal-native copy/paste/tab shortcuts in Windows Terminal, WezTerm, Alacritty, Kitty, Hyper, Tabby, Rio, mintty (Git Bash), PuTTY, and classic Windows Console (`ConsoleWindowClass`: `cmd.exe` / `powershell.exe`) while keeping `Ctrl + C` untouched for `SIGINT`.
 - **Layout-independent & `AltGr`-safe bindings**: Binds to virtual key codes (`$!vkXX` / `$!+vkXX`) so shortcuts work consistently across keyboard layouts and never fire on `AltGr` (`Ctrl + Alt`) combinations.
 - **Auto-repeat protection (`Alt + Q`)**: Waits for key release (`KeyWait`) so holding `Alt + Q` does not accidentally close windows behind the active one.
 - **Shell protection (`Alt + Q`)**: Refuses to close core Windows shell windows and host processes (desktop, taskbar, Start menu, Search, Lock screen, etc.).
