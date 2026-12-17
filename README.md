@@ -7,7 +7,7 @@ A collection of [AutoHotkey v2](https://www.autohotkey.com/) scripts for Windows
 | Folder | Script | Description |
 | --- | --- | --- |
 | [`macShortcuts/`](./macShortcuts/README.md) | [`mac-shortcuts.ahk`](./macShortcuts/mac-shortcuts.ahk) | macOS-style `Alt` shortcuts for closing windows (`Alt + Q`), browser/app tabs, copy/paste (including universal plain-text paste), select all, and save without overwriting `Ctrl` shortcuts. |
-| [`virtualDesktopsWindows/`](./virtualDesktopsWindows/README.md) | [`virtual-desktops.ahk`](./virtualDesktopsWindows/virtual-desktops.ahk) | Fast virtual desktop switching and flash-free window movement across Windows virtual desktops. |
+| [`windowManager/`](./windowManager/README.md) | [`window-manager.ahk`](./windowManager/window-manager.ahk) | Fast virtual desktop switching, flash-free window movement across virtual desktops, and multi-monitor window movement (`Ctrl + Alt + Left` / `Right`) with Per-Monitor DPI and DWM border support. |
 
 ## Prerequisites
 
