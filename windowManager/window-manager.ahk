@@ -140,8 +140,12 @@ global MONITOR_DEFAULTTONEAREST := 2
 global MDT_EFFECTIVE_DPI := 0
 
 global GWL_STYLE := -16
+global GWL_EXSTYLE := -20
 global WS_CAPTION := 0x00C00000
 global WS_THICKFRAME := 0x00040000
+global WS_EX_TOOLWINDOW := 0x00000080
+
+global WPF_RESTORETOMAXIMIZED := 0x0002
 
 global SW_SHOWNORMAL := 1
 global SW_MAXIMIZE := 3
@@ -236,6 +240,56 @@ GetWindowStyle(hwnd) {
         return DllCall("GetWindowLongPtrW", "Ptr", hwnd, "Int", GWL_STYLE, "Ptr")
     }
     return DllCall("GetWindowLongW", "Ptr", hwnd, "Int", GWL_STYLE, "Int")
+}
+
+GetWindowExStyle(hwnd) {
+    if (A_PtrSize == 8) {
+        return DllCall("GetWindowLongPtrW", "Ptr", hwnd, "Int", GWL_EXSTYLE, "Ptr")
+    }
+    return DllCall("GetWindowLongW", "Ptr", hwnd, "Int", GWL_EXSTYLE, "Int")
+}
+
+GetWorkspaceOffset(hwnd, monitors) {
+    if (GetWindowExStyle(hwnd) & WS_EX_TOOLWINDOW) {
+        return {x: 0, y: 0}
+    }
+    for mon in monitors {
+        if (mon.L == 0 && mon.T == 0) {
+            return {x: mon.WL, y: mon.WT}
+        }
+    }
+    return {x: 0, y: 0}
+}
+
+GetWindowPlacementObj(hwnd) {
+    wp := Buffer(44, 0)
+    NumPut("UInt", 44, wp, 0)
+    if (!DllCall("GetWindowPlacement", "Ptr", hwnd, "Ptr", wp, "Int")) {
+        return ""
+    }
+    return {
+        flags: NumGet(wp, 4, "UInt"),
+        showCmd: NumGet(wp, 8, "UInt"),
+        minX: NumGet(wp, 12, "Int"),
+        minY: NumGet(wp, 16, "Int"),
+        maxX: NumGet(wp, 20, "Int"),
+        maxY: NumGet(wp, 24, "Int"),
+        L: NumGet(wp, 28, "Int"),
+        T: NumGet(wp, 32, "Int"),
+        R: NumGet(wp, 36, "Int"),
+        B: NumGet(wp, 40, "Int"),
+    }
+}
+
+SetWindowPlacementObj(hwnd, flags, showCmd, minX, minY, maxX, maxY, normalRect) {
+    wp := Buffer(44, 0)
+    NumPut("UInt", 44, wp, 0)
+    NumPut("UInt", flags, wp, 4)
+    NumPut("UInt", showCmd, wp, 8)
+    NumPut("Int", minX, "Int", minY, wp, 12)
+    NumPut("Int", maxX, "Int", maxY, wp, 20)
+    NumPut("Int", normalRect.L, "Int", normalRect.T, "Int", normalRect.R, "Int", normalRect.B, wp, 28)
+    return DllCall("SetWindowPlacement", "Ptr", hwnd, "Ptr", wp, "Int") != 0
 }
 
 IsWindowArranged(hwnd) {
@@ -407,6 +461,20 @@ FindMonitorForWindow(hwnd, monitors, fallbackMon) {
     return idx ? monitors[idx] : fallbackMon
 }
 
+FindMonitorForRect(rect, monitors, fallbackMon) {
+    rc := Buffer(16, 0)
+    NumPut("Int", rect.L, "Int", rect.T, "Int", rect.R, "Int", rect.B, rc, 0)
+    hMon := DllCall("MonitorFromRect", "Ptr", rc, "UInt", MONITOR_DEFAULTTONEAREST, "Ptr")
+    if (hMon) {
+        for mon in monitors {
+            if (mon.hMon == hMon) {
+                return mon
+            }
+        }
+    }
+    return fallbackMon
+}
+
 GetAdjacentMonitorIndex(curIdx, direction, count, wrap := true) {
     if (count < 2 || curIdx < 1 || curIdx > count) {
         return 0
@@ -546,6 +614,8 @@ ComputeTargetVisibleRect(vis, srcMon, dstMon, isResizable, isArranged, allowSnap
         H: mapY.len,
         fracX: mapX.frac,
         fracY: mapY.frac,
+        scaledH: scaleH,
+        scaledV: scaleV,
     }
 }
 
@@ -613,79 +683,214 @@ MoveNormalWindow(hwnd, srcMon, dstMon, allowSnapScaling := true) {
     isArranged := allowSnapScaling && IsWindowArranged(hwnd)
 
     target := ComputeTargetVisibleRect(metrics.vis, srcMon, dstMon, isResizable, isArranged, allowSnapScaling)
-    flags := SWP_NOZORDER | SWP_NOACTIVATE | (isResizable ? 0 : SWP_NOSIZE)
+    dpiChanged := (srcMon.dpiX != dstMon.dpiX || srcMon.dpiY != dstMon.dpiY)
+    curVisW := metrics.vis.R - metrics.vis.L
+    curVisH := metrics.vis.B - metrics.vis.T
 
-    winX := target.L - metrics.padL
-    winY := target.T - metrics.padT
-    winW := target.W + metrics.padL + metrics.padR
-    winH := target.H + metrics.padT + metrics.padB
+    SetDwmTransitionsDisabled(hwnd, true)
+    try {
+        ; On cross-DPI moves, move with SWP_NOSIZE first whenever the window fits majority-on-target,
+        ; so Windows' WM_DPICHANGED scales it once cleanly instead of double-scaling a pre-resized rect.
+        useNoSizePass1 := !isResizable || (dpiChanged && curVisW <= dstMon.WW * 1.5 && curVisH <= dstMon.WH * 1.5)
+        if (useNoSizePass1) {
+            pass1L := target.L
+            pass1T := target.T
+            if (dpiChanged) {
+                ; Ensure the window's center lands inside dstMon so Windows triggers WM_DPICHANGED
+                cx := pass1L + (curVisW / 2)
+                cy := pass1T + (curVisH / 2)
+                if (cx < dstMon.L || cx >= dstMon.R) {
+                    pass1L := Clamp(pass1L, dstMon.WL, Max(dstMon.WL, dstMon.WR - curVisW))
+                }
+                if (cy < dstMon.T || cy >= dstMon.B) {
+                    pass1T := Clamp(pass1T, dstMon.WT, Max(dstMon.WT, dstMon.WB - curVisH))
+                }
+            }
+            if (!DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0,
+                "Int", pass1L - metrics.padL, "Int", pass1T - metrics.padT,
+                "Int", 0, "Int", 0,
+                "UInt", SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE, "Int")) {
+                return false
+            }
+        } else {
+            winX := target.L - metrics.padL
+            winY := target.T - metrics.padT
+            winW := target.W + metrics.padL + metrics.padR
+            winH := target.H + metrics.padT + metrics.padB
+            if (!DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0,
+                "Int", winX, "Int", winY, "Int", winW, "Int", winH,
+                "UInt", SWP_NOZORDER | SWP_NOACTIVATE, "Int")) {
+                return false
+            }
+        }
 
-    if (!DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0, "Int", winX, "Int", winY, "Int", winW, "Int", winH, "UInt", flags, "Int")) {
-        return false
-    }
+        ; Cross-DPI refinement pass: only adjust if WM_DPICHANGED did not already land on target
+        ; (e.g., snapped/tiled windows, DPI-unaware apps, or updated DWM border thickness).
+        if (dpiChanged) {
+            metrics2 := GetFramePadding(hwnd)
+            if (metrics2) {
+                actualL := metrics2.vis.L
+                actualT := metrics2.vis.T
+                actualW := metrics2.vis.R - metrics2.vis.L
+                actualH := metrics2.vis.B - metrics2.vis.T
+                if (isResizable) {
+                    posTol := (target.scaledH || target.scaledV) ? 1 : 3
+                    sizeTol := (target.scaledH || target.scaledV) ? 1 : 4
+                    if (Abs(actualL - target.L) > posTol || Abs(actualT - target.T) > posTol
+                        || Abs(actualW - target.W) > sizeTol || Abs(actualH - target.H) > sizeTol) {
+                        winX2 := target.L - metrics2.padL
+                        winY2 := target.T - metrics2.padT
+                        winW2 := target.W + metrics2.padL + metrics2.padR
+                        winH2 := target.H + metrics2.padT + metrics2.padB
+                        DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0,
+                            "Int", winX2, "Int", winY2, "Int", winW2, "Int", winH2,
+                            "UInt", SWP_NOZORDER | SWP_NOACTIVATE, "Int")
+                    }
+                } else {
+                    newVisL := dstMon.WL + Round(target.fracX * Max(0, dstMon.WW - actualW))
+                    newVisT := dstMon.WT + Round(target.fracY * Max(0, dstMon.WH - actualH))
+                    if (Abs(actualL - newVisL) > 1 || Abs(actualT - newVisT) > 1) {
+                        DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0,
+                            "Int", newVisL - metrics2.padL,
+                            "Int", newVisT - metrics2.padT,
+                            "Int", 0, "Int", 0,
+                            "UInt", SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE, "Int")
+                    }
+                }
+            }
+        }
 
-    ; Cross-DPI second pass: moving across monitors with different scaling triggers WM_DPICHANGED,
-    ; which can change invisible DWM border thickness and cause apps to apply Windows' suggested size.
-    if (srcMon.dpiX != dstMon.dpiX || srcMon.dpiY != dstMon.dpiY) {
-        metrics2 := GetFramePadding(hwnd)
-        if (metrics2) {
-            if (isResizable) {
-                winX2 := target.L - metrics2.padL
-                winY2 := target.T - metrics2.padT
-                winW2 := target.W + metrics2.padL + metrics2.padR
-                winH2 := target.H + metrics2.padT + metrics2.padB
-                DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0, "Int", winX2, "Int", winY2, "Int", winW2, "Int", winH2, "UInt", SWP_NOZORDER | SWP_NOACTIVATE, "Int")
-            } else {
-                actualVisW := metrics2.vis.R - metrics2.vis.L
-                actualVisH := metrics2.vis.B - metrics2.vis.T
-                newVisL := dstMon.WL + Round(target.fracX * Max(0, dstMon.WW - actualVisW))
-                newVisT := dstMon.WT + Round(target.fracY * Max(0, dstMon.WH - actualVisH))
+        ; Post-move bounds safeguard: if the window enforced a minimum size or custom aspect ratio
+        ; that pushed its right/bottom edge past the target work area, nudge position back inside.
+        after := GetFramePadding(hwnd)
+        if (after) {
+            afterW := after.vis.R - after.vis.L
+            afterH := after.vis.B - after.vis.T
+            clampedL := Clamp(after.vis.L, dstMon.WL, Max(dstMon.WL, dstMon.WR - afterW))
+            clampedT := Clamp(after.vis.T, dstMon.WT, Max(dstMon.WT, dstMon.WB - afterH))
+            if (clampedL != after.vis.L || clampedT != after.vis.T) {
                 DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0,
-                    "Int", newVisL - metrics2.padL,
-                    "Int", newVisT - metrics2.padT,
+                    "Int", clampedL - after.padL,
+                    "Int", clampedT - after.padT,
                     "Int", 0, "Int", 0,
                     "UInt", SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE, "Int")
             }
         }
-    }
 
-    ; Post-move bounds safeguard: if the window enforced a minimum size or custom aspect ratio
-    ; that pushed its right/bottom edge past the target work area, nudge position back inside.
-    after := GetFramePadding(hwnd)
-    if (after) {
-        afterW := after.vis.R - after.vis.L
-        afterH := after.vis.B - after.vis.T
-        clampedL := Clamp(after.vis.L, dstMon.WL, Max(dstMon.WL, dstMon.WR - afterW))
-        clampedT := Clamp(after.vis.T, dstMon.WT, Max(dstMon.WT, dstMon.WB - afterH))
-        if (clampedL != after.vis.L || clampedT != after.vis.T) {
-            DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0,
-                "Int", clampedL - after.padL,
-                "Int", clampedT - after.padT,
-                "Int", 0, "Int", 0,
-                "UInt", SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE, "Int")
-        }
+        return true
+    } finally {
+        SetDwmTransitionsDisabled(hwnd, false)
     }
+}
 
-    return true
+IsRectCloseToWorkArea(vis, mon, tol := 4) {
+    return (Abs(vis.L - mon.WL) <= tol
+        && Abs(vis.T - mon.WT) <= tol
+        && Abs(vis.R - mon.WR) <= tol
+        && Abs(vis.B - mon.WB) <= tol)
 }
 
 MoveMaximizedWindow(hwnd, srcMon, dstMon, monitors) {
+    metrics := GetFramePadding(hwnd)
+    if (!metrics) {
+        return false
+    }
+
+    wpOrig := GetWindowPlacementObj(hwnd)
+    wsOff := GetWorkspaceOffset(hwnd, monitors)
+    wpFlags := wpOrig ? (wpOrig.flags & WPF_RESTORETOMAXIMIZED) : 0
+    minX := wpOrig ? wpOrig.minX : -1
+    minY := wpOrig ? wpOrig.minY : -1
+    dstNormWS := ""
+
+    if (wpOrig && wpOrig.R > wpOrig.L && wpOrig.B > wpOrig.T) {
+        origScreen := {
+            L: wpOrig.L + wsOff.x,
+            T: wpOrig.T + wsOff.y,
+            R: wpOrig.R + wsOff.x,
+            B: wpOrig.B + wsOff.y,
+        }
+        normSrcMon := FindMonitorForRect(origScreen, monitors, srcMon)
+        isResizable := (GetWindowStyle(hwnd) & WS_THICKFRAME) != 0
+        mapped := ComputeTargetVisibleRect(origScreen, normSrcMon, dstMon, isResizable, false, true)
+        dstNormWS := {
+            L: mapped.L - wsOff.x,
+            T: mapped.T - wsOff.y,
+            R: mapped.L + mapped.W - wsOff.x,
+            B: mapped.T + mapped.H - wsOff.y,
+        }
+    }
+
+    dpiScaleX := srcMon.dpiX > 0 ? (dstMon.dpiX / srcMon.dpiX) : 1.0
+    dpiScaleY := srcMon.dpiY > 0 ? (dstMon.dpiY / srcMon.dpiY) : 1.0
+    dstPadL := Round(metrics.padL * dpiScaleX)
+    dstPadT := Round(metrics.padT * dpiScaleY)
+    dstPadR := Round(metrics.padR * dpiScaleX)
+    dstPadB := Round(metrics.padB * dpiScaleY)
+
     SetDwmTransitionsDisabled(hwnd, true)
     try {
-        DllCall("ShowWindow", "Ptr", hwnd, "Int", SW_RESTORE)
-        if (DllCall("IsZoomed", "Ptr", hwnd, "Int")) {
-            DllCall("ShowWindow", "Ptr", hwnd, "Int", SW_SHOWNORMAL)
-        }
-        if (DllCall("IsZoomed", "Ptr", hwnd, "Int")) {
+        ; Fast path: move directly to the destination monitor's maximized work area in one
+        ; SetWindowPos call while staying WS_MAXIMIZE (avoids unmaximize -> move -> re-maximize flicker).
+        moved := DllCall("SetWindowPos",
+            "Ptr", hwnd,
+            "Ptr", 0,
+            "Int", dstMon.WL - dstPadL,
+            "Int", dstMon.WT - dstPadT,
+            "Int", dstMon.WW + dstPadL + dstPadR,
+            "Int", dstMon.WH + dstPadT + dstPadB,
+            "UInt", SWP_NOZORDER | SWP_NOACTIVATE,
+            "Int") != 0
+
+        if (!moved) {
             return false
         }
 
-        ; Map restored bounds onto the destination monitor so unmaximizing later stays there
-        restoredMon := FindMonitorForWindow(hwnd, monitors, srcMon)
-        moved := MoveNormalWindow(hwnd, restoredMon, dstMon, true)
+        ; Refine frame padding once if crossing different DPIs changed maximized border metrics
+        if (srcMon.dpiX != dstMon.dpiX || srcMon.dpiY != dstMon.dpiY) {
+            metrics2 := GetFramePadding(hwnd)
+            if (metrics2 && !IsRectCloseToWorkArea(metrics2.vis, dstMon, 2)) {
+                DllCall("SetWindowPos",
+                    "Ptr", hwnd,
+                    "Ptr", 0,
+                    "Int", dstMon.WL - metrics2.padL,
+                    "Int", dstMon.WT - metrics2.padT,
+                    "Int", dstMon.WW + metrics2.padL + metrics2.padR,
+                    "Int", dstMon.WH + metrics2.padT + metrics2.padB,
+                    "UInt", SWP_NOZORDER | SWP_NOACTIVATE,
+                    "Int")
+            }
+        }
 
-        DllCall("ShowWindow", "Ptr", hwnd, "Int", SW_MAXIMIZE)
-        return moved
+        ; Silently update stored restored bounds (rcNormalPosition) onto the destination monitor
+        if (dstNormWS) {
+            SetWindowPlacementObj(hwnd, wpFlags, SW_MAXIMIZE, minX, minY, -1, -1, dstNormWS)
+        }
+
+        after := GetFramePadding(hwnd)
+        if (DllCall("IsZoomed", "Ptr", hwnd, "Int") && after && IsRectCloseToWorkArea(after.vis, dstMon, 4)) {
+            return true
+        }
+
+        ; Smooth fallback for apps that clamp direct SetWindowPos while WS_MAXIMIZE is set:
+        ; transition through SW_SHOWNORMAL at full destination work-area size (never shrinking small),
+        ; then immediately re-maximize with the mapped restored rect.
+        fullDstWS := {
+            L: dstMon.WL - wsOff.x,
+            T: dstMon.WT - wsOff.y,
+            R: dstMon.WR - wsOff.x,
+            B: dstMon.WB - wsOff.y,
+        }
+        SetWindowPlacementObj(hwnd, wpFlags, SW_SHOWNORMAL, minX, minY, -1, -1, fullDstWS)
+        if (dstNormWS) {
+            SetWindowPlacementObj(hwnd, wpFlags, SW_MAXIMIZE, minX, minY, -1, -1, dstNormWS)
+        } else {
+            DllCall("ShowWindow", "Ptr", hwnd, "Int", SW_MAXIMIZE)
+        }
+        if (!DllCall("IsZoomed", "Ptr", hwnd, "Int")) {
+            DllCall("ShowWindow", "Ptr", hwnd, "Int", SW_MAXIMIZE)
+        }
+        return true
     } finally {
         SetDwmTransitionsDisabled(hwnd, false)
     }
